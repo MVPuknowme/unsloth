@@ -12,6 +12,7 @@ from utils.account_context import account_thread
 from utils.gpu_memory_events import invalidates_gpu_memory as _invalidates_gpu_memory
 import atexit
 import logging
+import math
 import os
 import socket
 import struct
@@ -1149,34 +1150,49 @@ class LlamaServerBackend:
         raise RuntimeError(f"llama-server embedder POST {path} failed after retry") from last_exc
 
     def _stop_if_hung(self) -> bool:
-        """Caller holds _serve_lock. Stops only a server that misses a tiny probe; slow ones keep running."""
+        """Caller holds _serve_lock. Keeps a slow server if it answers a tiny embedding request."""
         with self._operation_condition:
             if self._closed:
                 return False
             self._probed = self._process
         try:
-            httpx.post(
+            response = httpx.post(
                 f"{self._base_url}/v1/embeddings",
-                json = {"input": ["x"], "model": "embedding"},
+                json = {"input": ["x"], "model": "embedding", "encoding_format": "float"},
                 headers = self._auth_headers(),
                 timeout = config.EMBED_REQUEST_TIMEOUT_S,
                 trust_env = False,
             )
-            return False
-        except httpx.HTTPError:
-            pass
+            response.raise_for_status()
+            body = response.json()
+            items = body.get("data") if isinstance(body, dict) else None
+            if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+                vector = items[0].get("embedding")
+                if (
+                    isinstance(vector, list)
+                    and vector
+                    and all(
+                        type(value) is int or (type(value) is float and math.isfinite(value))
+                        for value in vector
+                    )
+                ):
+                    return False
+            raise ValueError("expected one nonempty embedding vector")
+        except (httpx.HTTPError, ValueError) as exc:
+            probe_failure = str(exc)
         finally:
             with self._operation_condition:
                 self._probed = None
         if self._closed:
             return False
         logger.warning(
-            "llama-server embedder stopped responding, also after a restart; stopping it until the "
-            "next embedding. Last output:\n%s",
+            "llama-server embedder stopped responding to embedding requests after a restart; "
+            "stopping it until the next embedding. Probe failed: %s. Last output:\n%s",
+            probe_failure,
             "\n".join(self._stdout_lines[-10:])[:2000],
         )
         with self._lifecycle_lock:
-            # Its main loop is stuck, so SIGTERM would only be waited out.
+            # The main loop may be stuck, so don't wait for it to handle SIGTERM.
             self._kill_process(force = True)
         return True
 

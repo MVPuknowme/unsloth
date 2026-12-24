@@ -975,6 +975,7 @@ class _SentenceTransformersBackend:
 _backend_lock = threading.Lock()
 _backend = None
 _backend_key: str | None = None
+_backend_generation = 0
 # Read without _backend_lock (held across model loads); dict.get is atomic.
 _forced_backends: dict[str, str] = {}
 
@@ -1099,9 +1100,8 @@ def _plan_prefers_llama_server(model: str) -> bool:
         return False
 
 
-def _resolve_auto_for_model(model_name: str | None = None) -> str:
-    """Auto, but honouring the saved backend: an embedder with no GGUF stays on sentence-transformers."""
-    model = model_name or config.effective_embedding_model()
+def _auto_model_backend(model: str) -> str | None:
+    """A model's automatic backend preference before consulting hardware."""
     # Ahead of the stored record, since the filesystem was asked rather than guessed at; only auto
     # consults this, so an explicit RAG_EMBED_BACKEND still wins.
     if _model_is_local_gguf(model):
@@ -1119,7 +1119,31 @@ def _resolve_auto_for_model(model_name: str | None = None) -> str:
     # safetensors has a validated ST plan.
     if _model_names_gguf_repo(model):
         return "llama-server"
-    return _resident_hardware_choice()
+    return None
+
+
+def _resolve_auto_for_model(model_name: str | None = None) -> str:
+    """Auto, but honouring the saved backend: an embedder with no GGUF stays on sentence-transformers."""
+    model = model_name or config.effective_embedding_model()
+    return _auto_model_backend(model) or _resident_hardware_choice()
+
+
+def configured_backend(model: str) -> str:
+    """Resolve the saved backend preference without loading a backend or probing hardware."""
+    if config.is_connection_model(model):
+        return "connection"
+    raw = _raw_backend()
+    key = (_auto_model_backend(model) or "auto") if raw in _AUTO_ALIASES else raw
+    if key in _ST_ALIASES:
+        return "sentence-transformers"
+    if key in _LLAMA_ALIASES:
+        return "llama-server"
+    return key
+
+
+def backend_generation() -> int:
+    """Lifecycle marker for callers whose state should expire on a deliberate unload."""
+    return _backend_generation
 
 
 def sentence_transformers_runtime_available() -> bool:
@@ -1462,8 +1486,9 @@ def backend_is_loaded(model_name: str | None = None) -> bool:
 
 def release_backend() -> bool:
     """Drops the embedder, stopping its llama-server; safe mid-ingestion as the next embed rebuilds it."""
-    global _backend, _backend_key, _resident_hardware, _gpu_found_key
+    global _backend, _backend_key, _resident_hardware, _gpu_found_key, _backend_generation
     with _backend_lock:
+        _backend_generation += 1
         # Unload restarts fresh: past runtime fallbacks stop pinning; the saved model re-picks.
         _forced_backends.clear()
         backend, _backend, _backend_key = _backend, None, None

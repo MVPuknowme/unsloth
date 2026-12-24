@@ -20,6 +20,8 @@ export type EmbeddingModelSettings = {
   embeddingDevice: EmbeddingDevice;
   /** RAG_EMBED_DEVICE names a device, so the choice is read-only here. */
   embeddingDeviceLocked: boolean;
+  /** Seconds before automatic background embedding can resume. */
+  embeddingCooldownSeconds: number;
 };
 
 export type EmbeddingDevice = "auto" | "cpu" | "gpu";
@@ -42,6 +44,8 @@ type ApiEmbeddingModelSettings = {
   embedding_device?: EmbeddingDevice;
   // biome-ignore lint/style/useNamingConvention: API schema
   embedding_device_locked?: boolean;
+  // biome-ignore lint/style/useNamingConvention: API schema
+  embedding_cooldown_seconds?: number;
 };
 
 /** 409: not verifiable as an embedding model; retry with force to save anyway. */
@@ -62,6 +66,7 @@ function fromApi(settings: ApiEmbeddingModelSettings): EmbeddingModelSettings {
     backendLoaded: settings.backend_loaded ?? settings.loaded ?? false,
     embeddingDevice: settings.embedding_device ?? "auto",
     embeddingDeviceLocked: settings.embedding_device_locked ?? false,
+    embeddingCooldownSeconds: settings.embedding_cooldown_seconds ?? 0,
   };
 }
 
@@ -193,6 +198,18 @@ export async function unloadEmbeddingModel(): Promise<EmbeddingModelSettings> {
   if (!res.ok) {
     throw new Error(
       await readFastApiError(res, "Failed to unload the embedding model"),
+    );
+  }
+  return fromApi(await res.json());
+}
+
+export async function retryEmbeddingModel(): Promise<EmbeddingModelSettings> {
+  const res = await authFetch("/api/settings/embedding-model/retry", {
+    method: "POST",
+  });
+  if (!res.ok) {
+    throw new Error(
+      await readFastApiError(res, "Failed to resume background embedding"),
     );
   }
   return fromApi(await res.json());

@@ -820,12 +820,35 @@ def test_literal_gpu_env_raises_instead_of_moving_a_crashing_server_to_cpu(monke
     assert b._force_cpu is False
 
 
-def test_repeated_timeouts_on_a_live_gpu_server_do_not_move_it_to_cpu(monkeypatch):
+@pytest.mark.parametrize(
+    "status, content, stopped",
+    [
+        (200, b'{"data": [{"embedding": [1.0, 0.0]}]}', False),
+        (503, b'{"data": [{"embedding": [1.0, 0.0]}]}', True),
+        (200, b"not JSON", True),
+        (200, b'{"data": [{"embedding": []}]}', True),
+        (200, b'{"data": [{"embedding": ["broken"]}]}', True),
+    ],
+)
+def test_gpu_timeout_probe_requires_one_usable_embedding(monkeypatch, status, content, stopped):
+    import httpx
+
     monkeypatch.setattr(config, "EMBED_DEVICE", "auto")
     b = LlamaServerBackend()
     fake = _CrashingGpuServer(monkeypatch, b, timeout = True)
-    with pytest.raises(RuntimeError, match = "failed after retry"):
+    probes = []
+
+    def probe(url, **kwargs):
+        probes.append(kwargs["json"]["input"])
+        return httpx.Response(status, content = content, request = httpx.Request("POST", url))
+
+    monkeypatch.setattr(mod.httpx, "post", probe)
+    with pytest.raises(EmbedderTimeoutError, match = "failed after retry") as failed:
         b._post("/v1/embeddings", {"input": ["x"]})
+
+    assert probes == [["x"]]
+    assert failed.value.stopped is stopped
+    assert (b._process is None) is stopped
     assert fake.spawns == ["gpu", "gpu"]
     assert b._force_cpu is False
 

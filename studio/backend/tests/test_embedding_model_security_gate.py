@@ -436,6 +436,7 @@ def test_clean_repo_saves_under_force(client, monkeypatch):
         "backend_loaded": False,
         "embedding_device": "auto",
         "embedding_device_locked": False,
+        "embedding_cooldown_seconds": 0.0,
     }
 
 
@@ -597,6 +598,33 @@ def test_unload_is_offered_while_another_model_is_still_resident(client, monkeyp
     body = c.get("/embedding-model").json()
     assert body["loaded"] is False
     assert body["backend_loaded"] is False
+
+
+def test_embedding_retry_clears_cooldown_without_ejecting_model(client, monkeypatch):
+    from core.rag import conversation_archive, embeddings
+
+    c, saved = client
+    saved["model"] = "acme/embedder"
+    remaining = 120.0
+
+    def clear_cooldown():
+        nonlocal remaining
+        remaining = 0.0
+
+    def unexpected_release():
+        pytest.fail("retry must keep the resident embedder loaded")
+
+    monkeypatch.setattr(conversation_archive, "embedding_cooldown_remaining", lambda: remaining)
+    monkeypatch.setattr(conversation_archive, "clear_embedding_cooldown", clear_cooldown)
+    monkeypatch.setattr(embeddings, "backend_is_loaded", lambda model_name = None: True)
+    monkeypatch.setattr(embeddings, "release_backend", unexpected_release)
+    assert c.get("/embedding-model").json()["embedding_cooldown_seconds"] == 120.0
+
+    response = c.post("/embedding-model/retry")
+    assert response.status_code == 200
+    assert response.json()["embedding_cooldown_seconds"] == 0.0
+    assert response.json()["loaded"] is True
+    assert response.json()["embedding_model"] == "acme/embedder"
 
 
 def test_the_resolved_repo_is_what_gets_verified_and_scanned(client, monkeypatch):

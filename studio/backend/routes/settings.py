@@ -3553,6 +3553,7 @@ class EmbeddingModelResponse(BaseModel):
     embedding_device: Literal["auto", "cpu", "gpu"] = "auto"
     # RAG_EMBED_DEVICE names a device, so Settings shows it read-only.
     embedding_device_locked: bool = False
+    embedding_cooldown_seconds: float = 0.0
 
 
 class EmbeddingDevicePayload(BaseModel):
@@ -3593,6 +3594,8 @@ def _embedding_device_state() -> tuple[str, bool]:
 
 
 def _embedding_model_response() -> EmbeddingModelResponse:
+    from core.rag import conversation_archive
+
     model = get_rag_embedding_model()
     device, device_locked = _embedding_device_state()
     return EmbeddingModelResponse(
@@ -3605,6 +3608,7 @@ def _embedding_model_response() -> EmbeddingModelResponse:
         backend_loaded = _any_embedder_is_loaded(),
         embedding_device = device,
         embedding_device_locked = device_locked,
+        embedding_cooldown_seconds = conversation_archive.embedding_cooldown_remaining(),
     )
 
 
@@ -4528,6 +4532,18 @@ def update_embedding_model(
         model,
         payload.force,
     )
+    return _embedding_model_response()
+
+
+@_owner_settings_router.post("/embedding-model/retry", response_model = EmbeddingModelResponse)
+def retry_embedding_model(
+    current_subject: str = Depends(get_current_subject),
+) -> EmbeddingModelResponse:
+    """Resume background embedding on demand by clearing the current configuration's cooldown."""
+    from core.rag import conversation_archive
+
+    conversation_archive.clear_embedding_cooldown()
+    logger.info("settings.embedding_model_retry_requested subject=%s", current_subject)
     return _embedding_model_response()
 
 

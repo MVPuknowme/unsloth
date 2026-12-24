@@ -13,6 +13,9 @@ register("./helpers/hub-stub-resolver.mjs", import.meta.url);
 const { useEmbeddingModelStore } = await import(
   "../src/features/settings/stores/embedding-model-store.ts"
 );
+const { retryEmbeddingModel } = await import(
+  "../src/features/settings/api/embedding-model.ts"
+);
 
 type Settings = {
   embeddingModel: string;
@@ -24,6 +27,7 @@ type Settings = {
   backendLoaded: boolean;
   embeddingDevice: "auto" | "cpu" | "gpu";
   embeddingDeviceLocked: boolean;
+  embeddingCooldownSeconds: number;
 };
 
 function settings(model: string): Settings {
@@ -37,6 +41,7 @@ function settings(model: string): Settings {
     backendLoaded: false,
     embeddingDevice: "auto",
     embeddingDeviceLocked: false,
+    embeddingCooldownSeconds: 0,
   };
 }
 
@@ -79,6 +84,26 @@ test("a mount reads the setting", async () => {
     useEmbeddingModelStore.getState().settings?.embeddingModel,
     "unsloth/bge-m3",
   );
+});
+
+test("recovering background embedding refreshes cooldown without changing the model", async () => {
+  reset();
+  const model = "unsloth/bge-m3";
+  useEmbeddingModelStore.getState().applySettings({
+    ...settings(model),
+    embeddingCooldownSeconds: 120,
+  });
+  respondWith(model);
+  const respond = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    assert.equal(input, "/api/settings/embedding-model/retry");
+    assert.equal(init?.method, "POST");
+    return respond(input, init);
+  };
+
+  await useEmbeddingModelStore.getState().applyResidency(retryEmbeddingModel);
+  assert.equal(useEmbeddingModelStore.getState().settings?.embeddingModel, model);
+  assert.equal(useEmbeddingModelStore.getState().settings?.embeddingCooldownSeconds, 0);
 });
 
 test("a save that lands mid-read is not undone by it", async () => {

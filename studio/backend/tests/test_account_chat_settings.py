@@ -377,6 +377,7 @@ OWNER_PATHS = [
         "/openai-auto-switch": ("GET", "PUT"),
         "/embedding-model": ("GET", "PUT", "DELETE"),
         "/embedding-model/resolve": ("GET",),
+        "/embedding-model/retry": ("POST",),
         "/embedding-model/unload": ("POST",),
         "/embedding-model/device": ("PUT",),
         "/preview-links/rotate": ("POST",),

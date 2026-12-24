@@ -33,6 +33,7 @@ import {
   type EmbeddingModelResolution,
   EmbeddingModelVerificationError,
   resolveEmbeddingModel,
+  retryEmbeddingModel,
   unloadEmbeddingModel,
   updateEmbeddingDevice,
   updateEmbeddingModelSettings,
@@ -371,19 +372,33 @@ export function DocumentsRagSection(): ReactElement {
         )
       : "";
 
-  const unload = async () => {
+  const restoreEmbedder = async (action: "eject" | "restart" | "retry") => {
     setIsSavingEmbeddingModel(true);
     try {
-      await applyResidency(unloadEmbeddingModel);
-      toast.success(t("settings.general.rag.ejected"));
+      await applyResidency(
+        action === "retry" ? retryEmbeddingModel : unloadEmbeddingModel,
+      );
+      const message = {
+        eject: "settings.general.rag.ejected",
+        restart: "settings.general.rag.recovery.restartScheduled",
+        retry: "settings.general.rag.recovery.retryScheduled",
+      } as const;
+      toast.success(t(message[action]));
     } catch (error) {
-      toast.error(t("settings.general.rag.unloadFailed"), {
-        description: error instanceof Error ? error.message : undefined,
-      });
+      toast.error(
+        t(action === "eject"
+          ? "settings.general.rag.unloadFailed"
+          : "settings.general.rag.recovery.failed"),
+        { description: error instanceof Error ? error.message : undefined },
+      );
     } finally {
       setIsSavingEmbeddingModel(false);
     }
   };
+
+  const unload = () => restoreEmbedder("eject");
+  const cooldownMinutes = Math.ceil((embeddingModel?.embeddingCooldownSeconds ?? 0) / 60);
+  const canRestart = embeddingModel?.loaded && !embeddingModel.embeddingModel.startsWith("connection:");
 
   const changeDevice = async (device: EmbeddingDevice) => {
     if (device === embeddingModel?.embeddingDevice) return;
@@ -497,6 +512,37 @@ export function DocumentsRagSection(): ReactElement {
           </div>
         </div>
       </SettingsRow>
+      {cooldownMinutes > 0 || canRestart ? (
+        <SettingsRow
+          label={t("settings.general.rag.recovery.label")}
+          description={cooldownMinutes > 0
+            ? t("settings.general.rag.recovery.paused", { minutes: cooldownMinutes })
+            : t("settings.general.rag.recovery.restartDescription")}
+        >
+          <div className="flex flex-wrap justify-end gap-2">
+            {cooldownMinutes > 0 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isSavingEmbeddingModel}
+                onClick={() => void restoreEmbedder("retry")}
+              >
+                {t("settings.general.rag.recovery.retry")}
+              </Button>
+            ) : null}
+            {canRestart ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isSavingEmbeddingModel}
+                onClick={() => void restoreEmbedder("restart")}
+              >
+                {t("settings.general.rag.recovery.restart")}
+              </Button>
+            ) : null}
+          </div>
+        </SettingsRow>
+      ) : null}
       <ReembedDocumentsRow />
       <SettingsRow
         label={t("settings.general.rag.device")}

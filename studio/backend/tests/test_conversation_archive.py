@@ -2140,8 +2140,6 @@ def test_an_interrupted_gap_requeues_what_it_did_not_finish(conn, monkeypatch):
 def _timing_out_embedder(monkeypatch, stopped = True):
     from core.rag import embeddings
 
-    monkeypatch.setattr(conversation_archive, "_rest_s", 0.0)
-    monkeypatch.setattr(conversation_archive, "_rest_until", 0.0)
     calls, hung = [], [True]
     real = embeddings.encode_with_identity
 
@@ -2155,7 +2153,29 @@ def _timing_out_embedder(monkeypatch, stopped = True):
     return calls, hung
 
 
-def test_a_background_timeout_is_not_repeated_after_every_reply(conn, monkeypatch, caplog):
+@pytest.fixture(autouse = True)
+def _isolated_embedding_cooldowns(monkeypatch):
+    from collections import OrderedDict
+    monkeypatch.setattr(conversation_archive, "_cooldowns", OrderedDict())
+
+
+@pytest.fixture
+def cooldown_clock(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    now = [10000.0]
+    monkeypatch.setattr(
+        conversation_archive,
+        "time",
+        SimpleNamespace(monotonic = lambda: now[0], sleep = time.sleep),
+    )
+    return now
+
+
+def test_a_background_timeout_is_not_repeated_after_every_reply(
+    conn, monkeypatch, caplog, cooldown_clock
+):
     calls, hung = _timing_out_embedder(monkeypatch)
     chats = {name: _gap_thread(name, 2, tag = name) for name in ("rest-a", "rest-b")}
 
@@ -2171,15 +2191,19 @@ def test_a_background_timeout_is_not_repeated_after_every_reply(conn, monkeypatc
     assert caplog.text.count("embedder_resting") == 1
     assert not conversation_archive._noted_branches
 
-    first = conversation_archive._rest_s
-    conversation_archive._rest_until = 0.0
+    first = conversation_archive.embedding_cooldown_remaining()
+    cooldown_clock[0] += first
     reply()
-    assert len(calls) == 2 and conversation_archive._rest_s == 2 * first
+    assert len(calls) == 2 and conversation_archive.embedding_cooldown_remaining() == 2 * first
 
     hung[0] = False
-    conversation_archive._rest_until = 0.0
+    cooldown_clock[0] += 2 * first
     reply()
-    assert len(calls) == 4 and conversation_archive._rest_s == 0.0
+    assert len(calls) == 4 and conversation_archive.embedding_cooldown_remaining() == 0.0
+    hung[0] = True
+    chats["rest-c"] = _gap_thread("rest-c", 2, tag = "new after recovery")
+    reply()
+    assert conversation_archive.embedding_cooldown_remaining() == first
 
 
 def test_the_rest_holds_the_embedding_model_of_the_chats_own_account(conn, monkeypatch):
@@ -2215,11 +2239,17 @@ def test_a_reply_does_not_wait_for_a_resting_embedder(conn, monkeypatch):
     conversation_archive.note_branch("resting", turns)
     _run_gap()
     calls.clear()
-    assert conversation_archive.archive_turns("resting", turns) == 3
+    with monkeypatch.context() as patch:
+
+        def unexpected_backend(*_args, **_kwargs):
+            pytest.fail("a cooling embedder must not even acquire a tokenizer")
+
+        patch.setattr(embeddings, "token_counter", unexpected_backend)
+        assert conversation_archive.archive_turns("resting", turns) == 3
     assert calls == []
 
     hung[0] = False
-    monkeypatch.setattr(embeddings, "_backend", object())
+    conversation_archive.clear_embedding_cooldown()
     assert conversation_archive.archive_turns("resting", turns) == 3
     assert calls
 
@@ -2248,6 +2278,8 @@ def test_recall_during_the_rest_is_keyword_only_and_waits_for_nothing(conn, monk
 
 
 def test_turns_kept_for_keywords_during_the_rest_get_vectors_after_a_restart(conn, monkeypatch):
+    from core.rag import embeddings
+
     calls, hung = _timing_out_embedder(monkeypatch)
     turns = _gap_thread("rest-restart", 3, tag = "restart")
     conversation_archive.archive_turns("rest-restart", turns)
@@ -2261,13 +2293,16 @@ def test_turns_kept_for_keywords_during_the_rest_get_vectors_after_a_restart(con
 
     assert keyword_only() == 3
     hung[0] = False
-    monkeypatch.setattr(conversation_archive, "_rest_until", 0.0)
+    monkeypatch.setattr(embeddings, "_backend", None)
+    monkeypatch.setattr(embeddings, "_backend_generation", embeddings.backend_generation())
+    embeddings.release_backend()
+    assert conversation_archive.embedding_cooldown_remaining() == 0
     assert conversation_archive.archive_turns("rest-restart", turns) == 3
     assert keyword_only() == 0
     assert not conversation_archive.degraded()
 
 
-def test_the_rest_leaves_archived_turns_and_another_model_alone(conn, monkeypatch):
+def test_the_rest_leaves_archived_turns_and_another_model_alone(conn, monkeypatch, cooldown_clock):
     from core.rag import embeddings
 
     calls, hung = _timing_out_embedder(monkeypatch)
@@ -2276,17 +2311,103 @@ def test_the_rest_leaves_archived_turns_and_another_model_alone(conn, monkeypatc
     assert conversation_archive.archive_turns("rest-archived", turns) == 2
     model = config.effective_embedding_model()
     timeout = embeddings.EmbedderTimeoutError("failed after retry", stopped = True)
-    conversation_archive._rest_embedder(timeout, model)
+    embedder = conversation_archive._embedder_in_use(model)
+    conversation_archive._rest_embedder(timeout, embedder, cooldown_clock[0])
     assert conversation_archive._resting()
     assert conversation_archive.archive_turns("rest-archived", turns) == 0
     assert not conversation_archive.degraded()
 
-    until = conversation_archive._rest_until
-    conversation_archive._rest_embedder(timeout, model)
-    assert conversation_archive._rest_until == until
+    remaining = conversation_archive.embedding_cooldown_remaining()
+    conversation_archive._rest_embedder(timeout, embedder, cooldown_clock[0])
+    assert conversation_archive.embedding_cooldown_remaining() == remaining
 
-    conversation_archive._rest_embedder(timeout, "an earlier model")
+    earlier = conversation_archive._embedder_in_use("an earlier model")
+    conversation_archive._rest_embedder(timeout, earlier, cooldown_clock[0])
+    assert conversation_archive._resting()
+    monkeypatch.setattr(config, "effective_embedding_model", lambda: "third-model")
     assert not conversation_archive._resting()
+
+
+def test_same_model_with_different_account_backends_has_independent_cooldown(
+    conn, monkeypatch, cooldown_clock
+):
+    from core.rag import embeddings
+    from utils import embedding_model_settings
+    from utils.account_context import AccountContext, current_account, run_as
+
+    member = AccountContext(account_id = "b" * 32, username = "member")
+    monkeypatch.setattr(config, "EMBED_BACKEND", "auto")
+    monkeypatch.setattr(config, "effective_embedding_model", lambda: "test/same-model")
+    monkeypatch.setattr(
+        embedding_model_settings,
+        "get_stored_backend",
+        lambda _model: "llama-server" if current_account() == member else "st",
+    )
+
+    def unexpected_probe(*_args, **_kwargs):
+        pytest.fail("cooldown checks must not probe hardware or build a backend")
+
+    monkeypatch.setattr(embeddings, "_resolve_auto", unexpected_probe)
+    monkeypatch.setattr(embeddings, "_get_backend", unexpected_probe)
+    timeout = embeddings.EmbedderTimeoutError("hung member server", stopped = True)
+    member_embedder = run_as(member, conversation_archive._embedder_in_use)
+    conversation_archive._rest_embedder(timeout, member_embedder, cooldown_clock[0])
+    assert member_embedder.backend == "llama-server"
+    assert conversation_archive._embedder_in_use().backend == "sentence-transformers"
+    assert run_as(member, conversation_archive.embedding_cooldown_remaining) > 0
+    assert conversation_archive.embedding_cooldown_remaining() == 0
+
+    modes, prewarmed = [], []
+    monkeypatch.setattr(conversation_archive, "can_archive", lambda _thread: True)
+    monkeypatch.setattr(
+        conversation_archive, "_prewarm_turns", lambda thread, *_a: prewarmed.append(thread)
+    )
+    monkeypatch.setattr(conversation_archive, "_focused_lexical", lambda *_a: [])
+
+    def retrieve(*_args, mode, **_kwargs):
+        modes.append(mode)
+        return []
+
+    monkeypatch.setattr(retrieval, "retrieve_hybrid", retrieve)
+    for account, thread in ((member, "member"), (current_account(), "owner")):
+        run_as(account, conversation_archive._prewarm_thread, thread, [])
+        run_as(
+            account,
+            conversation_archive._candidates,
+            conn,
+            "scope",
+            "query",
+            "test/same-model",
+            1,
+            thread,
+        )
+    assert prewarmed == ["owner"]
+    assert modes == ["lexical", "hybrid"]
+
+
+def test_manual_cooldown_clear_ignores_in_flight_results_for_only_its_account(
+    monkeypatch, cooldown_clock
+):
+    from core.rag import embeddings
+    from utils.account_context import AccountContext, run_as
+
+    member = AccountContext(account_id = "c" * 32, username = "member")
+    monkeypatch.setattr(config, "EMBED_BACKEND", "llama-server")
+    monkeypatch.setattr(config, "effective_embedding_model", lambda: "test/same-model")
+    timeout = embeddings.EmbedderTimeoutError("hung", stopped = True)
+    owner_embedder = conversation_archive._embedder_in_use()
+    member_embedder = run_as(member, conversation_archive._embedder_in_use)
+    started = cooldown_clock[0]
+    conversation_archive._rest_embedder(timeout, owner_embedder, started)
+    conversation_archive._rest_embedder(timeout, member_embedder, started)
+    cooldown_clock[0] += 1
+    conversation_archive.clear_embedding_cooldown()
+    conversation_archive.clear_embedding_cooldown()
+    conversation_archive._rest_embedder(timeout, owner_embedder, started)
+    assert conversation_archive.embedding_cooldown_remaining() == 0
+    assert run_as(member, conversation_archive.embedding_cooldown_remaining) > 0
+    conversation_archive._rest_embedder(timeout, owner_embedder, cooldown_clock[0])
+    assert conversation_archive.embedding_cooldown_remaining() == conversation_archive._REST_S
 
 
 def test_a_direct_llama_call_holds_the_gap_closed(conn, monkeypatch):
